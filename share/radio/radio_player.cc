@@ -1,0 +1,1328 @@
+#include "radio_presets.h"
+#include "radio_player.h"
+#include "radio_library.h"
+#include "launcher/app_registry.h"
+#include "radio_stream_buffer.h"
+#include "radio_source.h"
+#include "mp3_trailer.h"
+#include "radio_hls.h"
+
+#include "bsp_audio.h"
+#include "audio_workspace.h"
+#include "speaker_dsp.h"
+#include "launcher/settings.h"
+#include "esp_crt_bundle.h"
+#include "esp_http_client.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "radio_ui.h"
+
+#include "decoder/esp_audio_dec_default.h"
+#include "simple_dec/esp_audio_simple_dec.h"
+#include "simple_dec/esp_audio_simple_dec_default.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <strings.h>
+
+namespace {
+
+constexpr char kTag[] = "radio_player";
+constexpr std::size_t kStreamStackBytes = 6144;
+constexpr std::size_t kInputSize = 4096;
+constexpr std::size_t kReaderReadSize = 1024;
+constexpr std::size_t kOutputSize = 8192;
+constexpr std::size_t kReaderStackBytes = 4096;
+static_assert(kStreamStackBytes + kOutputSize + kReaderStackBytes + kInputSize <= audio_workspace::kRealtimeBytes);
+// The simple decoder can return without consuming or producing while its
+// parser advances internal state; the vendor sample simply calls it again.
+constexpr unsigned kMaxIdleDecodeCalls = 8;
+// Optional extension appended to the reserved 16 KiB compressed FIFO. A
+// 230 kbps HLS stream drains 16 KiB in about half a second, shorter than a
+// typical segment switch. Kept at 8 KiB: once the FIFO is full the TCP window
+// and Wi-Fi RX buffers also fill, and 16 KiB left only ~9 KiB of heap.
+constexpr std::size_t kFifoExtensionBytes = 8 * 1024;
+// Free heap required before taking the extension; TS defers ~45 KiB inner-AAC
+// allocation until the first packet, whereas AAC/MP3 already claimed it in
+// open_decoder().
+constexpr std::size_t kFifoExtensionMinFreeTs = 64 * 1024;
+constexpr std::size_t kFifoExtensionMinFreeReady = 32 * 1024;
+StaticTask_t s_stream_tcb;
+StaticTask_t s_reader_tcb;
+constexpr std::size_t kLevelCount = 18;
+static_assert(kLevelCount == kEpisodeMeterBars);
+constexpr std::size_t kMaxStations = 10;
+// Consecutive silent failures tolerated before moving to the next station.
+constexpr uint8_t kMaxFailedAttempts = 3;
+// Two dead stations in a row is a network problem (hotspot without data,
+// captive portal), not bad stations: stop walking the list and keep retrying.
+constexpr uint8_t kMaxAutoSkips = 2;
+
+std::atomic<bool> s_network_connected{false};
+std::atomic<bool> s_wanted_playing{true};
+std::atomic<std::size_t> s_station_index{0};
+std::atomic<std::size_t> s_station_count{0};
+std::atomic<uint32_t> s_generation{1};
+std::atomic<bool> s_stream_active{false};
+std::atomic<bool> s_shutdown_requested{false};
+std::atomic<TaskHandle_t> s_player_task{nullptr};
+SemaphoreHandle_t s_player_stopped;
+SemaphoreHandle_t s_station_mutex;
+bool s_decoders_registered;
+RadioStation *s_stations;
+bool s_finite_stream;
+// URL of the stream currently owned by player_task (written only before the
+// HTTP reader starts and never mutated until that reader has been joined).
+char s_stream_url[sizeof(RadioStation::url)] = "";
+// Finite playback has one track. Keep its signed URL in the remaining
+// station slots, separate from both the station snapshot and HLS scratch.
+char *episode_url() {
+    static_assert(kEpisodeUrlBytes <= (kMaxStations - 1) * sizeof(RadioStation));
+    return reinterpret_cast<char *>(audio_workspace::radio::stations() + sizeof(RadioStation));
+}
+std::atomic<RadioPlaybackState> s_episode_state{RadioPlaybackState::Stopped};
+std::atomic<uint32_t> s_episode_offset{0};
+std::atomic<uint32_t> s_episode_total{0};
+std::atomic<uint8_t> s_episode_levels[kLevelCount]{};
+
+void clear_episode_levels() {
+    for (auto &level : s_episode_levels) level.store(0, std::memory_order_relaxed);
+}
+
+void report_playback(RadioPlaybackState state, const char *message) {
+    if (s_finite_stream) s_episode_state.store(state);
+    else radio_ui_set_playback(state, message);
+}
+
+RadioStation station_snapshot(std::size_t index) {
+    RadioStation station = {};
+    if (!s_stations || !s_station_mutex ||
+        xSemaphoreTake(s_station_mutex, pdMS_TO_TICKS(250)) != pdTRUE) {
+        return station;
+    }
+    const std::size_t count = std::max<std::size_t>(s_station_count.load(), 1);
+    station = s_stations[index % count];
+    xSemaphoreGive(s_station_mutex);
+    return station;
+}
+
+void save_setting(const char *key, uint8_t value) {
+    nvs_handle_t handle;
+    if (nvs_open("radio", NVS_READWRITE, &handle) != ESP_OK) return;
+    nvs_set_u8(handle, key, value);
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+uint8_t load_setting(const char *key, uint8_t fallback) {
+    nvs_handle_t handle;
+    if (nvs_open("radio", NVS_READONLY, &handle) != ESP_OK) return fallback;
+    uint8_t value = fallback;
+    if (nvs_get_u8(handle, key, &value) != ESP_OK) value = fallback;
+    nvs_close(handle);
+    return value;
+}
+
+void save_station_name(const char *name) {
+    nvs_handle_t handle;
+    if (nvs_open("radio", NVS_READWRITE, &handle) != ESP_OK) return;
+    if (name && name[0]) {
+        nvs_set_str(handle, "station_name", name);
+    } else {
+        nvs_erase_key(handle, "station_name");
+    }
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+// Copies the station name the listener last chose. Returns false when no
+// station has been remembered yet.
+bool load_station_name(char *name, std::size_t capacity) {
+    if (!name || capacity == 0) return false;
+    name[0] = '\0';
+    nvs_handle_t handle;
+    if (nvs_open("radio", NVS_READONLY, &handle) != ESP_OK) return false;
+    std::size_t length = capacity;
+    const esp_err_t error = nvs_get_str(handle, "station_name", name, &length);
+    nvs_close(handle);
+    if (error != ESP_OK) {
+        name[0] = '\0';
+        return false;
+    }
+    return name[0] != '\0';
+}
+
+// Installs a catalog under the station mutex and reports the index that should
+// stay selected. `preferred_name` keeps the previous station when the fresh
+// catalog still carries it.
+bool install_stations(const RadioStation *stations, std::size_t count,
+                      const char *preferred_name, std::size_t *selected) {
+    if (!stations || count == 0 || !s_stations || !s_station_mutex) return false;
+    count = std::min(count, kMaxStations);
+
+    // Stop the current request before replacing its backing catalog. The
+    // streaming task uses a value snapshot, so the swap is atomic to users.
+    s_generation.fetch_add(1, std::memory_order_acq_rel);
+    if (xSemaphoreTake(s_station_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
+    std::memcpy(s_stations, stations, count * sizeof(RadioStation));
+    if (count < kMaxStations) {
+        std::memset(s_stations + count, 0,
+                    (kMaxStations - count) * sizeof(RadioStation));
+    }
+    std::size_t index = 0;
+    if (preferred_name && preferred_name[0]) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (std::strcmp(s_stations[i].name, preferred_name) == 0) {
+                index = i;
+                break;
+            }
+        }
+    }
+    s_station_count.store(count, std::memory_order_release);
+    s_station_index.store(index, std::memory_order_release);
+    xSemaphoreGive(s_station_mutex);
+    if (selected) *selected = index;
+    return true;
+}
+
+bool request_still_current(uint32_t generation, std::size_t station) {
+    if (s_shutdown_requested.load(std::memory_order_acquire) ||
+        !s_network_connected.load(std::memory_order_acquire) ||
+        !s_wanted_playing.load(std::memory_order_acquire) ||
+        s_generation.load(std::memory_order_acquire) != generation) {
+        return false;
+    }
+    const std::size_t selected = s_station_index.load(std::memory_order_acquire);
+    if (selected == station) return true;
+    // R453: adding the first favorite (or unfavoriting the playing station)
+    // compacts the playlist and shifts the playing station to a new slot. If
+    // the newly selected slot still carries the exact same stream URL, keep
+    // the live HTTP/HLS session instead of tearing it down and re-buffering.
+    if (s_finite_stream || !s_stream_url[0]) return false;
+    const RadioStation now = station_snapshot(selected);
+    return now.url[0] && std::strcmp(now.url, s_stream_url) == 0;
+}
+
+void calculate_levels(const uint8_t *pcm, std::size_t bytes, uint8_t channels) {
+    if (!pcm || bytes < 64) return;
+    const auto *samples = reinterpret_cast<const int16_t *>(pcm);
+    const std::size_t sample_count = bytes / sizeof(int16_t);
+    if (sample_count < kLevelCount) return;
+    const std::size_t frames = sample_count / std::max<uint8_t>(channels, 1);
+    if (frames < kLevelCount) return;
+
+    uint8_t levels[kLevelCount] = {};
+    for (std::size_t band = 0; band < kLevelCount; ++band) {
+        const std::size_t begin = band * frames / kLevelCount;
+        const std::size_t end = (band + 1) * frames / kLevelCount;
+        int64_t energy = 0;
+        std::size_t count = 0;
+        for (std::size_t frame = begin; frame < end; ++frame) {
+            int32_t mixed = 0;
+            for (uint8_t channel = 0; channel < channels; ++channel) {
+                mixed += samples[frame * channels + channel];
+            }
+            mixed /= std::max<uint8_t>(channels, 1);
+            energy += static_cast<int64_t>(mixed) * mixed;
+            ++count;
+        }
+        const float rms = count ? std::sqrt(static_cast<float>(energy) / count) : 0.0f;
+        float db = rms > 1.0f ? 20.0f * std::log10(rms / 32768.0f) : -80.0f;
+        int value = static_cast<int>((db + 58.0f) * 2.25f);
+        if (s_finite_stream) {
+            s_episode_levels[band].store(
+                static_cast<uint8_t>(std::clamp(value, 0, 100)),
+                std::memory_order_relaxed);
+            continue;
+        }
+        value += static_cast<int>((band * 13 + s_generation.load()) % 9) - 4;
+        levels[band] = static_cast<uint8_t>(std::clamp(value, 2, 100));
+    }
+    if (!s_finite_stream) radio_ui_set_audio_levels(levels, kLevelCount);
+}
+
+std::size_t downmix_to_mono(uint8_t *pcm, std::size_t bytes, uint8_t channels) {
+    if (!pcm || channels == 0) return 0;
+    if (channels == 1) return bytes & ~static_cast<std::size_t>(1);
+
+    auto *samples = reinterpret_cast<int16_t *>(pcm);
+    const std::size_t frames = bytes / (sizeof(int16_t) * channels);
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        int32_t mixed = 0;
+        for (uint8_t channel = 0; channel < channels; ++channel) {
+            mixed += samples[frame * channels + channel];
+        }
+        samples[frame] = static_cast<int16_t>(mixed / channels);
+    }
+    return frames * sizeof(int16_t);
+}
+
+// Out of memory is not the station's fault: it must not count toward skipping
+// a healthy station, and retrying at the station back-off rate fragments the heap.
+enum class StreamResult { Played, Failed, OutOfMemory, Finished };
+
+esp_audio_simple_dec_handle_t open_decoder(esp_audio_simple_dec_type_t type, bool *out_of_memory) {
+    esp_audio_simple_dec_cfg_t config = {
+        .dec_type = type,
+        .dec_cfg = nullptr,
+        .cfg_size = 0,
+        .use_frame_dec = false,
+    };
+    esp_audio_simple_dec_handle_t decoder = nullptr;
+    const esp_audio_err_t error = esp_audio_simple_dec_open(&config, &decoder);
+    if (error != ESP_AUDIO_ERR_OK) {
+        ESP_LOGE(kTag, "Audio decoder open failed: %d", error);
+        *out_of_memory = error == ESP_AUDIO_ERR_MEM_LACK;
+        return nullptr;
+    }
+    return decoder;
+}
+
+struct StreamReader {
+    radio_stream::Buffer buffer;
+    radio_stream::IcyFilter icy;
+    RadioSource &source;
+    std::size_t station;
+    uint32_t generation;
+    std::atomic<bool> stop{false}, finished{false};
+    std::atomic<uint32_t> max_read_ms{0}, network_bytes{0};
+    StreamReader(uint8_t *storage, std::size_t bytes, uint8_t *extension, std::size_t extension_bytes,
+                 uint32_t interval, RadioSource &http, std::size_t index, uint32_t version)
+        : buffer(storage, bytes, extension, extension_bytes), icy(interval), source(http), station(index), generation(version) {}
+};
+
+void stream_reader_task(void *arg) {
+    auto &reader = *static_cast<StreamReader *>(arg);
+    unsigned empty_reads = 0;
+    while (!reader.stop.load(std::memory_order_acquire) &&
+           request_still_current(reader.generation, reader.station)) {
+        std::size_t room = 0;
+        uint8_t *target = reader.buffer.write_data(room);
+        if (!room) {
+            // A notification is retained if the decoder frees room just before this wait.
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        const std::size_t queued_before = reader.buffer.available();
+        const int64_t begin = esp_timer_get_time();
+        const int received = reader.source.read(target, std::min<std::size_t>(room, kReaderReadSize));
+        const auto elapsed = static_cast<uint32_t>((esp_timer_get_time() - begin) / 1000);
+        reader.max_read_ms.store(std::max(reader.max_read_ms.load(), elapsed));
+        if (elapsed >= 1500) {
+            ESP_LOGW(kTag, "Read stalled %u ms (queued before=%u now=%u)", (unsigned)elapsed,
+                     (unsigned)queued_before, (unsigned)reader.buffer.available());
+        }
+        if (received < 0) {
+            ESP_LOGW(kTag, "Stream read error: %d", received);
+            break;
+        }
+        if (!received) {
+            if (reader.source.complete() || ++empty_reads > 3) break;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        empty_reads = 0;
+        reader.network_bytes.fetch_add(received, std::memory_order_relaxed);
+        reader.buffer.commit(reader.icy.filter(target, received));
+    }
+    ESP_LOGI(kTag, "HTTP reader stopped. stack_free=%u", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+    reader.finished.store(true, std::memory_order_release);
+    vTaskSuspend(nullptr);
+}
+
+StreamResult stream_station(std::size_t station, uint32_t generation, RadioSource::LiveCursor &live_cursor) {
+    if (!request_still_current(generation, station)) return StreamResult::Failed;
+    const RadioStation preset = s_finite_stream ? RadioStation{} : station_snapshot(station);
+    const char *url = s_finite_stream ? episode_url() : preset.url;
+    std::strncpy(s_stream_url, url, sizeof(s_stream_url) - 1);
+    s_stream_url[sizeof(s_stream_url) - 1] = '\0';
+    if (!url[0]) {
+        ESP_LOGE(kTag, "Station %u has no stream URL", static_cast<unsigned>(station));
+        return StreamResult::Failed;
+    }
+    report_playback(RadioPlaybackState::Connecting, "正在连接电台");
+
+    struct Request { uint32_t generation; std::size_t station; std::atomic<bool> stop{false}; } request{generation, station};
+    // Use the unused auxiliary tail rather than fragment AAC's large heap block.
+    constexpr size_t scratch_offset = (sizeof(RadioStation) * kMaxStations + 15) & ~size_t(15);
+    constexpr size_t scratch_bytes = audio_workspace::radio::kStationBytes - scratch_offset;
+    static_assert(scratch_bytes >= RadioSource::kHlsWorkspaceBytes);
+    RadioSource source([](void *context) {
+        const auto &r = *static_cast<Request *>(context);
+        return r.stop.load(std::memory_order_acquire) || !request_still_current(r.generation, r.station);
+    }, &request, audio_workspace::radio::stations() + scratch_offset, scratch_bytes);
+    if (!s_finite_stream) source.set_live_cursor(&live_cursor);
+
+    bool played_audio = false;
+    bool reached_end = false;
+    uint32_t stream_offset = s_finite_stream ? s_episode_offset.load() : 0;
+    bool out_of_memory = false;
+    esp_audio_simple_dec_handle_t decoder = nullptr;
+    uint8_t *output = audio_workspace::storage + kStreamStackBytes;
+    uint8_t *input = output + kOutputSize + kReaderStackBytes;
+    uint8_t *compressed = nullptr;
+    uint8_t *extension = nullptr;
+    if (s_finite_stream) clear_episode_levels();
+
+    // QingTing channels play from their HLS mirror; if that returns an HTTP
+    // unavailable status (e.g. 404/403/410), remember that URL and fall back
+    // immediately to the original MP3 URL.
+    static char s_qingting_no_hls_url[64] = "";
+    char hls_url[64];
+    const bool qingting = !s_finite_stream &&
+                          radio_hls::qingting_hls(preset.url, hls_url, sizeof(hls_url)) &&
+                          std::strcmp(hls_url, s_qingting_no_hls_url) != 0;
+    do {
+        bool opened = request_still_current(generation, station) &&
+                      (s_finite_stream ? source.open_episode(url, stream_offset)
+                                       : source.open(qingting ? hls_url : preset.url));
+        if (!opened && qingting && !source.oom() && request_still_current(generation, station)) {
+            const int http_status = source.status();
+            if (http_status == 404 || http_status == 403 || http_status == 410) {
+                ESP_LOGW(kTag, "QingTing HLS unavailable (HTTP %d), falling back to MP3", http_status);
+                std::snprintf(s_qingting_no_hls_url, sizeof(s_qingting_no_hls_url), "%s", hls_url);
+                opened = source.open(preset.url, 0);
+            }
+        }
+        if (!opened) {
+            out_of_memory = source.oom();
+            break;
+        }
+        if (s_finite_stream) {
+            s_episode_total.store(source.episode_total());
+            if (!source.resume_episode(stream_offset, input, kInputSize)) break;
+        }
+        const esp_audio_simple_dec_type_t dec_type = s_finite_stream ? ESP_AUDIO_SIMPLE_DEC_TYPE_MP3 : source.type();
+        decoder = open_decoder(dec_type, &out_of_memory);
+        if (!decoder) break;
+
+        // The foreground owner already reserved this contiguous FIFO. Do not
+        // allocate a 16 KiB heap block after HTTP/MP3 have fragmented the heap.
+        constexpr std::size_t reserved = audio_workspace::radio::kCompressedBytes;
+        static_assert(reserved <= audio_workspace::kAuxBytes);
+        compressed = audio_workspace::aux();
+        // Taken after the decoder so its large init block comes first; falls
+        // back to the reserved 16 KiB alone when the heap is tight.
+        const std::size_t min_free = dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_TS
+                                         ? kFifoExtensionMinFreeTs
+                                         : kFifoExtensionMinFreeReady;
+        namespace netbuf = audio_workspace::network_buffer;
+        static_assert(kFifoExtensionBytes <= sizeof(netbuf::storage));
+        if (netbuf::acquire(netbuf::Use::RadioFifo)) {
+            extension = netbuf::storage;
+        } else if (esp_get_free_heap_size() >= min_free &&
+            heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= kFifoExtensionBytes + 4096) {
+            extension = static_cast<uint8_t *>(
+                heap_caps_malloc(kFifoExtensionBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+        const auto icy_interval = source.icy_interval();
+        const int64_t buffer_wait_us = source.buffer_wait_us();
+        StreamReader reader(compressed, reserved, extension, extension ? kFifoExtensionBytes : 0,
+                            icy_interval, source, station, generation);
+        const std::size_t capacity = reader.buffer.capacity();
+        // Priority 7, above the decoder (6): the reader only copies bytes, and draining
+        // the socket promptly keeps lwIP from dropping a live stream's small segments.
+        TaskHandle_t reader_task = xTaskCreateStatic(stream_reader_task, "radio_http", kReaderStackBytes,
+            &reader, 7, reinterpret_cast<StackType_t *>(output + kOutputSize), &s_reader_tcb);
+        if (!reader_task) break;
+        ESP_LOGI(kTag, "Radio buffer: %u bytes, prefill=%u, icy=%u, free=%u",
+            (unsigned)capacity, (unsigned)radio_stream::resume_bytes(capacity, !s_finite_stream && source.hls()),
+            (unsigned)icy_interval,
+            (unsigned)esp_get_free_heap_size());
+
+        report_playback(RadioPlaybackState::Buffering, "正在缓冲");
+        bool decode_failed = false;
+        bool format_ready = false;
+        bool showing_playing = false;
+        std::size_t pending_input = 0;
+        uint8_t source_channels = 1;
+        uint32_t sample_rate = 0;
+        // High-pass + limiter: at 100% the codec curve adds +6 dB, so loud
+        // stations would otherwise clip hard inside the DAC.
+        SpeakerDsp dsp;
+        bool buffering = true;
+        uint32_t refills = 0;
+        int64_t stats_at = esp_timer_get_time();
+        int64_t last_meter_us = 0;
+        int64_t buffer_started = stats_at;
+        int64_t decoding_since = 0;
+        while (request_still_current(generation, station)) {
+            const bool finished = reader.finished.load(std::memory_order_acquire);
+            const auto available = reader.buffer.available();
+            if (finished && !available && !pending_input) {
+                // MP3 trailers can consume a few bytes without another PCM
+                // frame. A whole unrendered input block is a playback loss.
+                const bool unplayed_tail = s_finite_stream && decoding_since &&
+                    stream_offset - s_episode_offset.load() >= kInputSize;
+                reached_end = reader.source.complete() && !unplayed_tail;
+                break;
+            }
+            // Live HLS can spend several hundred milliseconds opening the next
+            // segment. Keep the larger reserve for first tune-in and every
+            // recovery so playback does not resume into the same short gap.
+            const auto resume_at = radio_stream::resume_bytes(capacity, !s_finite_stream && reader.source.hls());
+            if (buffering && available < resume_at && !finished) {
+                if (esp_timer_get_time() - buffer_started >= buffer_wait_us) {
+                    ESP_LOGW(kTag, "Audio prefill timed out at %u/%u bytes", unsigned(available), unsigned(resume_at));
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            buffering = false;
+            const std::size_t input_room = kInputSize - pending_input;
+            if (!input_room && !(finished && !available)) {
+                ESP_LOGE(kTag, "Decoder input carry is full: pending=%u", (unsigned)pending_input);
+                decode_failed = true;
+                break;
+            }
+            const auto received = reader.buffer.read(input + pending_input, input_room);
+            if (received) xTaskNotifyGive(reader_task);
+            if (!received && !(finished && pending_input)) {
+                buffering = true;
+                buffer_started = esp_timer_get_time();
+                if (s_finite_stream) clear_episode_levels();
+                ++refills;
+                showing_playing = false;
+                report_playback(RadioPlaybackState::Buffering, "正在缓冲");
+                continue;
+            }
+
+            if (s_finite_stream) stream_offset += received;
+            const bool end_of_input = reader.finished.load(std::memory_order_acquire) && !reader.buffer.available();
+            esp_audio_simple_dec_raw_t raw = {
+                .buffer = input,
+                .len = static_cast<uint32_t>(pending_input + received),
+                .eos = s_finite_stream && end_of_input && reader.source.complete(),
+                .consumed = 0,
+                .frame_recover = ESP_AUDIO_SIMPLE_DEC_RECOVERY_NONE,
+            };
+            pending_input = 0;
+            unsigned idle_calls = 0;
+            while (raw.len > 0 && request_still_current(generation, station)) {
+                if (!decoding_since) decoding_since = esp_timer_get_time();
+                esp_audio_simple_dec_out_t frame = {
+                    .buffer = output,
+                    .len = kOutputSize,
+                    .needed_size = 0,
+                    .decoded_size = 0,
+                };
+                raw.consumed = 0;
+                const esp_audio_err_t result =
+                    esp_audio_simple_dec_process(decoder, &raw, &frame);
+                if (result == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+                    ESP_LOGE(kTag, "Decoder needs %u bytes, buffer has %u",
+                             static_cast<unsigned>(frame.needed_size),
+                             static_cast<unsigned>(kOutputSize));
+                    decode_failed = true;
+                    raw.len = 0;
+                    break;
+                }
+                if (result == ESP_AUDIO_ERR_MEM_LACK) {
+                    // The decoder retries its ~23 KiB init on every block; doing
+                    // that per network read shreds the heap. End the session and
+                    // let the player's back-off decide when to try again.
+                    ESP_LOGW(kTag, "Audio decoder lacks memory; ending session");
+                    out_of_memory = true;
+                    decode_failed = true;
+                    raw.len = 0;
+                    break;
+                }
+                if (result != ESP_AUDIO_ERR_OK) {
+                    ESP_LOGW(kTag, "Audio decode failed: %d", result);
+                    decode_failed = true;
+                    raw.len = 0;
+                    break;
+                }
+                if (raw.consumed > raw.len) raw.consumed = raw.len;
+                raw.buffer += raw.consumed;
+                raw.len -= raw.consumed;
+
+                if (frame.decoded_size > 0) {
+                    esp_audio_simple_dec_info_t info = {};
+                    if (!format_ready &&
+                        esp_audio_simple_dec_get_info(decoder, &info) == ESP_AUDIO_ERR_OK) {
+                        source_channels = std::clamp<uint8_t>(info.channel, 1, 2);
+                        if (info.bits_per_sample != 16 || info.sample_rate < 8000 ||
+                            info.sample_rate > 48000 ||
+                            bsp_audio_set_format(info.sample_rate, 16, 1) != ESP_OK) {
+                            ESP_LOGE(kTag, "Unsupported stream format: %luHz/%ubit/%uch",
+                                     static_cast<unsigned long>(info.sample_rate),
+                                     info.bits_per_sample, source_channels);
+                            decode_failed = true;
+                            raw.len = 0;
+                            break;
+                        }
+                        // Radio and Xiaozhi share one user-visible master volume.
+                        // Do not multiply it by the legacy radio NVS volume again.
+                        bsp_audio_set_volume(100);
+                        sample_rate = info.sample_rate;
+                        ESP_LOGI(kTag, "Radio output: system=%u%%, app=100%%",
+                                 static_cast<unsigned>(bsp_audio_get_master_volume()));
+                        format_ready = true;
+                        ESP_LOGI(kTag, "Playing %s at %luHz/%uch -> mono", preset.name,
+                                 static_cast<unsigned long>(info.sample_rate), source_channels);
+                    }
+                    if (format_ready) {
+                        const std::size_t mono_bytes =
+                            downmix_to_mono(frame.buffer, frame.decoded_size, source_channels);
+                        dsp.configure(sample_rate, bsp_audio_get_master_volume());
+                        dsp.process(reinterpret_cast<int16_t *>(frame.buffer), mono_bytes / sizeof(int16_t));
+                        esp_err_t written = bsp_audio_write(frame.buffer, mono_bytes);
+                        for (unsigned retry = 0; written != ESP_OK && retry < 2 &&
+                             request_still_current(generation, station); ++retry) {
+                            vTaskDelay(pdMS_TO_TICKS(20));
+                            written = bsp_audio_write(frame.buffer, mono_bytes);
+                        }
+                        if (written != ESP_OK) {
+                            ESP_LOGW(kTag, "Speaker write failed; ending session");
+                            decode_failed = true;
+                            break;
+                        }
+                        decoding_since = 0;
+                        // Meter updates are visual, not part of every MP3 frame's deadline.
+                        const int64_t now = esp_timer_get_time();
+                        if (s_finite_stream) s_episode_offset.store(stream_offset - raw.len);
+                        if (app_registry_screen_is_on() && now - last_meter_us >= 50000) {
+                            calculate_levels(frame.buffer, mono_bytes, 1);
+                            last_meter_us = now;
+                        }
+                        if (!showing_playing) {
+                            played_audio = true;
+                            showing_playing = true;
+                            report_playback(RadioPlaybackState::Playing, "正在播放");
+                        }
+                    }
+                }
+
+                // Always give newly refilled data a chance to produce a frame
+                // before timing out a decoder that keeps consuming input.
+                if (decoding_since && esp_timer_get_time() - decoding_since >= INT64_C(12000000)) {
+                    ESP_LOGW(kTag, "Audio decoder produced no playable PCM for 12 s");
+                    decode_failed = true;
+                    break;
+                }
+                if (raw.consumed == 0 && frame.decoded_size == 0) {
+                    // Call again like the vendor sample; only a parser that
+                    // stays idle keeps its tail for the next network block.
+                    if (++idle_calls >= kMaxIdleDecodeCalls) break;
+                } else {
+                    idle_calls = 0;
+                }
+            }
+            if (raw.len > 0 && end_of_input) {
+                if (!decode_failed && raw.eos && played_audio && dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_MP3 &&
+                    mp3_trailer::complete(raw.buffer, raw.len)) {
+                    reached_end = true;
+                    break;
+                }
+                decode_failed = true;
+            } else if (raw.len > 0) {
+                // The simple decoder may cache an incomplete frame and leave
+                // its input tail unconsumed. Keep that tail at the front so a
+                // later network read cannot overwrite the decoder's frame.
+                std::memmove(input, raw.buffer, raw.len);
+                pending_input = raw.len;
+            }
+            if (out_of_memory || decode_failed) break;
+            if (esp_timer_get_time() - stats_at >= 10000000) {
+                stats_at = esp_timer_get_time();
+                ESP_LOGI(kTag, "Radio health: queued=%u/%u refills=%u max_read_ms=%u bytes=%u heap=%u largest=%u",
+                    (unsigned)reader.buffer.available(), (unsigned)capacity, (unsigned)refills,
+                    (unsigned)reader.max_read_ms.load(), (unsigned)reader.network_bytes.load(),
+                    (unsigned)esp_get_free_heap_size(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+            }
+        }
+        // Never close the HTTP client or release FIFO/stack while a read is in flight.
+        reader.stop.store(true, std::memory_order_release);
+        request.stop.store(true, std::memory_order_release);
+        xTaskNotifyGive(reader_task);
+        while (!reader.finished.load(std::memory_order_acquire)) vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelete(reader_task);
+        ESP_LOGI(kTag, "Radio session: refills=%u max_read_ms=%u bytes=%u stack_free=%u",
+            (unsigned)refills, (unsigned)reader.max_read_ms.load(),
+            (unsigned)reader.network_bytes.load(), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+    } while (false);
+
+    // compressed belongs to the shared workspace until the player is stopped.
+    if (s_finite_stream) clear_episode_levels();
+    if (decoder) esp_audio_simple_dec_close(decoder);
+    if (extension == audio_workspace::network_buffer::storage)
+        audio_workspace::network_buffer::release(audio_workspace::network_buffer::Use::RadioFifo);
+    else heap_caps_free(extension);
+    out_of_memory |= source.oom();
+    if (s_finite_stream && reached_end && played_audio) return StreamResult::Finished;
+    if (played_audio) return StreamResult::Played;
+    return out_of_memory ? StreamResult::OutOfMemory : StreamResult::Failed;
+}
+
+void player_task(void *) {
+    RadioSource::LiveCursor live_cursor{};
+    uint32_t cursor_generation = 0;
+    std::size_t last_attempted_station = SIZE_MAX;
+    uint8_t failed_attempts = 0;
+    uint8_t auto_skips = 0;
+    std::size_t auto_skip_target = SIZE_MAX;
+    bool reported_no_network = false;
+    bool reported_paused = false;
+
+    while (!s_shutdown_requested.load(std::memory_order_acquire)) {
+        if (!s_network_connected.load(std::memory_order_acquire)) {
+            if (!reported_no_network) {
+                report_playback(RadioPlaybackState::Stopped, "等待网络");
+                reported_no_network = true;
+            }
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        reported_no_network = false;
+
+        if (!s_wanted_playing.load(std::memory_order_acquire)) {
+            if (!reported_paused && !s_finite_stream) {
+                report_playback(RadioPlaybackState::Stopped, "已暂停");
+                reported_paused = true;
+            }
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        reported_paused = false;
+
+        const std::size_t station = s_station_index.load(std::memory_order_acquire);
+        const uint32_t generation = s_generation.load(std::memory_order_acquire);
+        if (generation != cursor_generation) {
+            live_cursor = {};
+            cursor_generation = generation;
+        }
+        if (station != last_attempted_station) {
+            if (station != auto_skip_target) auto_skips = 0; // the user changed station
+            last_attempted_station = station;
+            failed_attempts = 0;
+        }
+        s_stream_active.store(true, std::memory_order_release);
+        const StreamResult result = stream_station(station, generation, live_cursor);
+        if (s_finite_stream) {
+            if (request_still_current(generation, station)) {
+                s_wanted_playing.store(false);
+                report_playback(result == StreamResult::Finished ? RadioPlaybackState::Finished
+                                                                 : RadioPlaybackState::Error, "");
+            }
+            s_stream_active.store(false, std::memory_order_release);
+            continue;
+        }
+        s_stream_active.store(false, std::memory_order_release);
+        if (!request_still_current(generation, station)) continue;
+
+        if (result == StreamResult::OutOfMemory) {
+            // 🔴 2026-12-14 v1.47.2：OOM 不再死磕同一站。AAC 台要 35.5KB 连续
+            //   内存，largest 洞不足时**永远**重试失败（12-14 真机：同站循环
+            //   paused/retry，收音机等于不能听）。与下方 unreachable 同款换台：
+            //   连续 3 次 OOM 就跳到下一站，让 ICY/MP3 台（~23KB）先响起来。
+            ++failed_attempts;
+            const std::size_t count = radio_player_station_count();
+            if (failed_attempts >= kMaxFailedAttempts && count > 1 && auto_skips < kMaxAutoSkips) {
+                ESP_LOGW(kTag, "Station %u cannot decode (memory), skipping to the next one",
+                         static_cast<unsigned>(station));
+                report_playback(RadioPlaybackState::Error, "电台无法播放 已换台");
+                for (unsigned i = 0; i < 12 && !s_shutdown_requested.load(); ++i) {
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                }
+                failed_attempts = 0;
+                ++auto_skips;
+                radio_player_select_relative(1);
+                auto_skip_target = s_station_index.load(std::memory_order_acquire);
+                continue;
+            }
+            // Keep the station and its failure count; give other tasks time
+            // to release memory before the next ~23 KiB decoder attempt.
+            ESP_LOGW(kTag, "Radio paused for memory; retrying station %u later",
+                     static_cast<unsigned>(station));
+            report_playback(RadioPlaybackState::Reconnecting,
+                                  "内存不足，稍后重试");
+            for (unsigned i = 0; i < 100 && request_still_current(generation, station); ++i) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            continue;
+        }
+
+        if (result == StreamResult::Played) {
+            // The stream worked at least briefly, so this station is alive and
+            // simply dropped. Keep it and reconnect.
+            failed_attempts = 0;
+            auto_skips = 0;
+            report_playback(RadioPlaybackState::Reconnecting,
+                                  "信号中断，正在重连");
+            for (unsigned i = 0; i < 6 && request_still_current(generation, station); ++i) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            continue;
+        }
+
+        ++failed_attempts;
+        const std::size_t count = radio_player_station_count();
+        // Public directories keep dead entries around. After a few silent
+        // failures, move on instead of retrying the same address forever.
+        if (failed_attempts >= kMaxFailedAttempts && count > 1 && auto_skips < kMaxAutoSkips) {
+            ESP_LOGW(kTag, "Station %u unreachable, skipping to the next one",
+                     static_cast<unsigned>(station));
+            report_playback(RadioPlaybackState::Error,
+                                  "电台无法播放 已换台");
+            for (unsigned i = 0; i < 12 && !s_shutdown_requested.load(); ++i) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            failed_attempts = 0;
+            ++auto_skips;
+            radio_player_select_relative(1);
+            auto_skip_target = s_station_index.load(std::memory_order_acquire);
+            continue;
+        }
+
+        // Still retrying on its own: show progress, not a dead end.
+        const bool network_suspect = auto_skips >= kMaxAutoSkips;
+        report_playback(RadioPlaybackState::Reconnecting,
+                              network_suspect ? "网络无法访问电台，重试中" : "连接失败，正在重试");
+        for (unsigned i = 0; i < (network_suspect ? 60u : 25u) && request_still_current(generation, station); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+
+    s_stream_active.store(false, std::memory_order_release);
+    ESP_LOGI(kTag, "Player task stopped");
+    if (s_player_stopped != nullptr) xSemaphoreGive(s_player_stopped);
+    vTaskSuspend(nullptr);
+}
+
+}  // namespace
+
+bool radio_player_init(bool finite_stream) {
+    if (s_player_task.load(std::memory_order_acquire) != nullptr) {
+        // A bounded deinit may deliberately leave a slow worker and all of its
+        // resources alive.  Do not let the next app entry mistake that
+        // shutting-down worker for a reusable player instance.
+        return finite_stream == s_finite_stream && !s_shutdown_requested.load(std::memory_order_acquire);
+    }
+    if (!audio_workspace::acquire(audio_workspace::Owner::Radio)) {
+        ESP_LOGE(kTag, "Audio workspace still owned by another app");
+        return false;
+    }
+    s_shutdown_requested.store(false, std::memory_order_release);
+    s_network_connected.store(false, std::memory_order_release);
+    s_wanted_playing.store(false, std::memory_order_release);
+    s_stream_active.store(false, std::memory_order_release);
+    s_finite_stream = finite_stream;
+    s_episode_state.store(RadioPlaybackState::Stopped);
+    s_episode_offset.store(0);
+    s_episode_total.store(0);
+
+    s_station_mutex = xSemaphoreCreateMutex();
+    s_player_stopped = xSemaphoreCreateBinary();
+    static_assert(kMaxStations * sizeof(RadioStation) <= audio_workspace::radio::kStationBytes);
+    static_assert(audio_workspace::radio::kCompressedBytes % alignof(RadioStation) == 0);
+    s_stations = reinterpret_cast<RadioStation *>(audio_workspace::radio::stations());
+    std::memset(s_stations, 0, kMaxStations * sizeof(RadioStation));
+    auto cleanup_failed_init = []() {
+        if (s_stations) {
+            s_stations = nullptr;
+        }
+        if (s_player_stopped) {
+            vSemaphoreDelete(s_player_stopped);
+            s_player_stopped = nullptr;
+        }
+        if (s_station_mutex) {
+            vSemaphoreDelete(s_station_mutex);
+            s_station_mutex = nullptr;
+        }
+        bsp_audio_deinit();
+        audio_workspace::release(audio_workspace::Owner::Radio);
+        ESP_LOGE(kTag, "Player init failed. free=%u largest=%u",
+                 (unsigned)esp_get_free_heap_size(),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        return false;
+    };
+    if (!s_station_mutex || !s_player_stopped || !s_stations) return cleanup_failed_init();
+    if (finite_stream) {
+        s_station_count.store(1);
+        s_station_index.store(0);
+    } else {
+        // R451: once the user has favorites, they are the default playlist and
+        // the radio starts instantly without waiting for IP city discovery.
+        const std::size_t fav_count =
+            radio_library_read_favorites(s_stations, kRadioMaxFavorites);
+        if (fav_count > 0) {
+            s_station_count.store(fav_count);
+        } else {
+            std::memcpy(s_stations, kRadioPresets, sizeof(kRadioPresets));
+            s_station_count.store(sizeof(kRadioPresets) / sizeof(kRadioPresets[0]));
+        }
+        const std::size_t count = radio_player_station_count();
+        ESP_LOGI(kTag, "Initial playlist: %u stations (%u favorites)",
+                 static_cast<unsigned>(count), static_cast<unsigned>(fav_count));
+        std::size_t initial = load_setting("station", 0) % count;
+        char remembered[sizeof(RadioStation::name)] = {};
+        if (load_station_name(remembered, sizeof(remembered))) {
+            for (std::size_t i = 0; i < count; ++i) {
+                if (std::strcmp(s_stations[i].name, remembered) == 0) {
+                    initial = i;
+                    break;
+                }
+            }
+        }
+        s_station_index.store(initial);
+    }
+
+    if (bsp_audio_init_playback() != ESP_OK) return cleanup_failed_init();
+    if (esp_audio_dec_register_default() != ESP_AUDIO_ERR_OK) {
+        bsp_audio_deinit();
+        return cleanup_failed_init();
+    }
+    if (esp_audio_simple_dec_register_default() != ESP_AUDIO_ERR_OK) {
+        esp_audio_dec_unregister_default();
+        bsp_audio_deinit();
+        return cleanup_failed_init();
+    }
+    s_decoders_registered = true;
+    bsp_audio_set_volume(100);
+
+    if (!s_finite_stream) {
+        radio_ui_set_station(s_station_index.load(), radio_player_station_count(),
+                             radio_player_station(s_station_index.load()));
+        radio_ui_set_volume(radio_player_volume());
+    }
+    TaskHandle_t task = xTaskCreateStatic(player_task, "radio_stream", kStreamStackBytes, nullptr, 6,
+        reinterpret_cast<StackType_t *>(audio_workspace::storage), &s_stream_tcb);
+    if (task == nullptr) {
+        esp_audio_simple_dec_unregister_default();
+        esp_audio_dec_unregister_default();
+        s_decoders_registered = false;
+        bsp_audio_deinit();
+        return cleanup_failed_init();
+    }
+    s_player_task.store(task, std::memory_order_release);
+    ESP_LOGI(kTag, "Player ready. free=%u largest=%u", (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    return true;
+}
+
+bool radio_player_deinit(uint32_t timeout_ms) {
+    s_wanted_playing.store(false, std::memory_order_release);
+    s_network_connected.store(false, std::memory_order_release);
+    s_shutdown_requested.store(true, std::memory_order_release);
+    s_generation.fetch_add(1, std::memory_order_acq_rel);
+
+    if (s_player_task.load(std::memory_order_acquire) != nullptr) {
+        if (s_player_stopped == nullptr ||
+            xSemaphoreTake(s_player_stopped, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+            if (timeout_ms) ESP_LOGE(kTag, "Player task did not stop in %ums; keeping resources alive",
+                     (unsigned)timeout_ms);
+            return false;
+        }
+    }
+
+    // The worker reports completion and suspends. Delete it before allowing
+    // the next application to use its stack/buffers in the shared workspace.
+    if (auto task = s_player_task.exchange(nullptr)) vTaskDelete(task);
+    if (s_decoders_registered) {
+        esp_audio_simple_dec_unregister_default();
+        esp_audio_dec_unregister_default();
+        s_decoders_registered = false;
+    }
+    bsp_audio_deinit();
+    if (s_player_stopped) {
+        vSemaphoreDelete(s_player_stopped);
+        s_player_stopped = nullptr;
+    }
+    if (s_station_mutex) {
+        vSemaphoreDelete(s_station_mutex);
+        s_station_mutex = nullptr;
+    }
+    if (s_stations) {
+        s_stations = nullptr;
+    }
+    s_station_count.store(0, std::memory_order_release);
+    audio_workspace::release(audio_workspace::Owner::Radio);
+    ESP_LOGI(kTag, "Player deinit complete. free=%u largest=%u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    return true;
+}
+
+void radio_player_set_network(bool connected) {
+    if (s_network_connected.exchange(connected) == connected) return;
+    s_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+bool radio_player_play_episode(const char *url, uint32_t offset) {
+    if (!s_finite_stream || !s_player_task.load() || !url || !*url ||
+        std::strlen(url) >= kEpisodeUrlBytes || s_shutdown_requested.load() || s_wanted_playing.load() ||
+        s_stream_active.load()) return false;
+    s_generation.fetch_add(1, std::memory_order_acq_rel);
+    std::strcpy(episode_url(), url);
+    s_episode_offset.store(offset);
+    s_episode_total.store(0);
+    report_playback(RadioPlaybackState::Connecting, "");
+    s_wanted_playing.store(true, std::memory_order_release);
+    return true;
+}
+
+EpisodePlayback radio_player_episode() {
+    return {s_episode_state.load(), s_episode_offset.load(), s_episode_total.load()};
+}
+
+void radio_player_episode_levels(uint8_t out[kEpisodeMeterBars]) {
+    if (!out) return;
+    if (!s_finite_stream || !s_stream_active.load(std::memory_order_acquire) ||
+        !s_wanted_playing.load(std::memory_order_acquire)) {
+        std::memset(out, 0, kEpisodeMeterBars);
+        return;
+    }
+    for (std::size_t i = 0; i < kEpisodeMeterBars; ++i) {
+        out[i] = s_episode_levels[i].load(std::memory_order_relaxed);
+    }
+}
+
+void radio_player_toggle() {
+    radio_player_set_playing(!radio_player_is_playing());
+}
+
+void radio_player_set_playing(bool playing) {
+    // Idempotent: re-asserting the current state must not bump s_generation,
+    // which would tear down a healthy stream and force a full re-prefill.
+    if (s_wanted_playing.exchange(playing, std::memory_order_acq_rel) == playing) {
+        return;
+    }
+    s_generation.fetch_add(1, std::memory_order_acq_rel);
+    if (!playing) {
+        if (s_finite_stream) clear_episode_levels();
+        report_playback(RadioPlaybackState::Stopped, "已暂停");
+    }
+}
+
+bool radio_player_is_playing() {
+    return s_wanted_playing.load(std::memory_order_acquire);
+}
+
+bool radio_player_wait_idle(uint32_t timeout_ms) {
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    while (s_stream_active.load(std::memory_order_acquire)) {
+        if (static_cast<int32_t>(deadline - xTaskGetTickCount()) <= 0) return false;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return true;
+}
+
+void radio_player_select_relative(int delta) {
+    const int count = static_cast<int>(radio_player_station_count());
+    const int current = static_cast<int>(s_station_index.load());
+    const std::size_t next = static_cast<std::size_t>((current + delta + count) % count);
+    radio_player_set_station(next);
+}
+
+void radio_player_set_station(std::size_t index) {
+    index %= radio_player_station_count();
+    s_station_index.store(index, std::memory_order_release);
+    s_generation.fetch_add(1, std::memory_order_acq_rel);
+    save_setting("station", static_cast<uint8_t>(index));
+    const RadioStation chosen = radio_player_station(index);
+    save_station_name(chosen.name);
+    radio_ui_set_station(index, radio_player_station_count(), radio_player_station(index));
+    if (radio_player_is_playing()) {
+        report_playback(RadioPlaybackState::Connecting, "正在切换电台");
+    }
+}
+
+std::size_t radio_player_station_index() {
+    return s_station_index.load(std::memory_order_acquire);
+}
+
+std::size_t radio_player_station_count() {
+    return std::max<std::size_t>(s_station_count.load(std::memory_order_acquire), 1);
+}
+
+RadioStation radio_player_station(std::size_t index) {
+    return station_snapshot(index);
+}
+
+bool radio_player_replace_stations(const RadioStation *stations, std::size_t count) {
+    std::size_t selected = 0;
+    if (!install_stations(stations, count, nullptr, &selected)) return false;
+
+    save_setting("station", static_cast<uint8_t>(selected));
+    const RadioStation chosen = radio_player_station(selected);
+    save_station_name(chosen.name);
+    radio_ui_set_station(selected, radio_player_station_count(), chosen);
+    ESP_LOGI(kTag, "Installed local catalog with %u stations",
+             static_cast<unsigned>(radio_player_station_count()));
+    return true;
+}
+
+bool radio_player_replace_stations_resuming(const RadioStation *stations,
+                                           std::size_t count) {
+    if (!stations || count == 0 || !s_stations || !s_station_mutex) return false;
+    // R451: favorites own the main playlist. Background IP city discovery
+    // still updates the Flash 本市/本省 categories, but never shuffles or
+    // interrupts the user's favorite list (nor a temporary audition).
+    if (radio_library_favorite_count() > 0) return true;
+    count = std::min(count, kMaxStations);
+
+    const std::size_t old_count = s_station_count.load(std::memory_order_acquire);
+    const std::size_t current_index = s_station_index.load(std::memory_order_acquire);
+    if (old_count > 0 && current_index < old_count) {
+        // A background catalog arrived while a station is selected (normally
+        // already playing). Keep that station at the SAME index and leave
+        // s_generation untouched: stream_station() owns a value snapshot and
+        // checks (generation, index), so playback continues without a gap.
+        // Replacing in place also uses only one RadioStation of stack instead
+        // of a 4 KiB temporary catalog on the 6 KiB catalog_worker stack.
+        if (xSemaphoreTake(s_station_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
+        const RadioStation keep = s_stations[current_index];
+        if (keep.name[0] || keep.url[0]) {
+            std::size_t write = 0;
+            std::size_t written = 0;
+            for (std::size_t read = 0; read < count && written < kMaxStations - 1; ++read) {
+                if (write == current_index) ++write;
+                if ((keep.url[0] && std::strcmp(stations[read].url, keep.url) == 0) ||
+                    (keep.name[0] && std::strcmp(stations[read].name, keep.name) == 0)) {
+                    continue;
+                }
+                s_stations[write++] = stations[read];
+                ++written;
+            }
+            s_stations[current_index] = keep;
+            const std::size_t merged_count =
+                std::min<std::size_t>(kMaxStations, std::max(written + 1, current_index + 1));
+            if (merged_count < kMaxStations) {
+                std::memset(s_stations + merged_count, 0,
+                            (kMaxStations - merged_count) * sizeof(RadioStation));
+            }
+            s_station_count.store(merged_count, std::memory_order_release);
+            xSemaphoreGive(s_station_mutex);
+
+            save_setting("station", static_cast<uint8_t>(current_index));
+            radio_ui_set_station(current_index, merged_count, keep);
+            ESP_LOGI(kTag, "Merged %u catalog stations around '%s' at %u/%u (stream kept)",
+                     static_cast<unsigned>(written), keep.name,
+                     static_cast<unsigned>(current_index), static_cast<unsigned>(merged_count));
+            return true;
+        }
+        xSemaphoreGive(s_station_mutex);
+    }
+
+    char remembered[sizeof(RadioStation::name)] = {};
+    const bool has_remembered = load_station_name(remembered, sizeof(remembered));
+
+    std::size_t selected = 0;
+    if (!install_stations(stations, count, has_remembered ? remembered : nullptr,
+                          &selected)) {
+        return false;
+    }
+
+    save_setting("station", static_cast<uint8_t>(selected));
+    const RadioStation chosen = radio_player_station(selected);
+    save_station_name(chosen.name);
+    radio_ui_set_station(selected, radio_player_station_count(), chosen);
+    if (has_remembered && selected > 0) {
+        ESP_LOGI(kTag, "Resumed remembered station '%s' at index %u",
+                 chosen.name, static_cast<unsigned>(selected));
+    } else {
+        ESP_LOGI(kTag, "Installed local catalog with %u stations",
+                 static_cast<unsigned>(radio_player_station_count()));
+    }
+    return true;
+}
+
+bool radio_player_sync_favorites(bool keep_current_as_temp) {
+    if (!s_stations || !s_station_mutex) return false;
+    const std::size_t pin_index = s_station_index.load(std::memory_order_acquire);
+    const RadioStation keep = keep_current_as_temp ? station_snapshot(pin_index) : RadioStation{};
+    const bool pin_valid = keep.url[0] != '\0';
+    // R453: snapshot favorites from Flash BEFORE taking s_station_mutex. The
+    // merge below is then pure RAM, so the audio task's 250 ms station_snapshot()
+    // never stalls behind SPIFFS reads/garbage collection.
+    RadioStation favs[kRadioMaxFavorites] = {};
+    const std::size_t fav_count = radio_library_read_favorites(favs, kRadioMaxFavorites);
+    const std::size_t preset_count = sizeof(kRadioPresets) / sizeof(kRadioPresets[0]);
+    const std::size_t src_count = fav_count > 0 ? fav_count : preset_count;
+
+    if (xSemaphoreTake(s_station_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
+    auto read_src = [&](std::size_t i, RadioStation *out) -> bool {
+        *out = fav_count > 0 ? favs[i] : kRadioPresets[i];
+        return true;
+    };
+    auto matches_keep = [&](const RadioStation &s) {
+        return pin_valid && ((s.url[0] && std::strcmp(s.url, keep.url) == 0) ||
+                             (s.name[0] && std::strcmp(s.name, keep.name) == 0));
+    };
+
+    // Always pin the currently playing station at its current slot and skip
+    // any duplicate of it in the new source list. Whether the user just
+    // favorited the playing station, unfavorited it, or toggled a different
+    // row in the library, (generation, index) stays unchanged so the active
+    // HTTP stream never reconnects.
+    const bool pin_slot = pin_valid && pin_index < kMaxStations;
+    std::size_t write = 0;
+    std::size_t new_index = 0;
+    for (std::size_t r = 0; r < src_count && write < kMaxStations; ++r) {
+        RadioStation tmp = {};
+        if (!read_src(r, &tmp)) continue;
+        if (pin_slot && matches_keep(tmp)) continue;
+        if (pin_slot && write == pin_index) ++write;
+        if (write >= kMaxStations) break;
+        s_stations[write++] = tmp;
+    }
+    bool keep_stream_index = false;
+    if (pin_slot) {
+        if (write < pin_index) {
+            // The list shrank below the old slot (e.g. removing the last
+            // favorite while a high preset/catalog slot was selected): append
+            // `keep` contiguously rather than leaving unplayable empty slots.
+            new_index = write;
+            s_stations[write++] = keep;
+        } else {
+            // Keep the playing station at the SAME index and never bump
+            // generation below: stream_station() checks (generation, index),
+            // so keeping both unchanged lets audio continue without a gap.
+            new_index = pin_index;
+            s_stations[pin_index] = keep;
+            // If the source loop ended right at pin_index (e.g. 1 favorite and
+            // pin_index == 1), the loop's pre-write skip never ran. Count the
+            // slot we just wrote BEFORE the trailing memset below, otherwise
+            // memset(s_stations + new_count) wipes `keep` and leaves a hole!
+            if (write == pin_index) ++write;
+            keep_stream_index = true;
+        }
+    }
+    const std::size_t new_count = write;
+    if (new_count < kMaxStations) {
+        std::memset(s_stations + new_count, 0,
+                    (kMaxStations - new_count) * sizeof(RadioStation));
+    }
+    s_station_count.store(std::max<std::size_t>(new_count, 1), std::memory_order_release);
+    s_station_index.store(new_index, std::memory_order_release);
+    const RadioStation chosen = s_stations[new_index];
+    xSemaphoreGive(s_station_mutex);
+
+    // Whenever pin_slot holds, s_stations[new_index] is `keep` (same stream
+    // URL as before), so s_generation stays untouched even if compaction moved
+    // the slot; request_still_current() matches the URL and keeps playing.
+    if (!pin_slot) {
+        s_generation.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (!keep_stream_index) {
+        save_setting("station", static_cast<uint8_t>(new_index));
+        save_station_name(chosen.name);
+    }
+    radio_ui_set_station(new_index, radio_player_station_count(), chosen);
+    ESP_LOGI(kTag, "Synced playlist: %u stations (%u favorites), selected %u ('%s', seamless=%d)",
+             static_cast<unsigned>(new_count), static_cast<unsigned>(fav_count),
+             static_cast<unsigned>(new_index), chosen.name, pin_slot ? 1 : 0);
+    return true;
+}
+
+bool radio_player_play_library_station(const RadioStation &station) {
+    if (!s_stations || !s_station_mutex || !station.url[0]) return false;
+    // R453: load favorites from Flash before taking s_station_mutex so the
+    // playlist swap is pure RAM and never blocks the audio task on SPIFFS.
+    RadioStation favs[kRadioMaxFavorites] = {};
+    const std::size_t fav_count = radio_library_read_favorites(favs, kRadioMaxFavorites);
+    const std::size_t preset_count = sizeof(kRadioPresets) / sizeof(kRadioPresets[0]);
+    const std::size_t src_count = fav_count > 0 ? fav_count : preset_count;
+    auto read_src = [&](std::size_t i) -> const RadioStation & {
+        return fav_count > 0 ? favs[i] : kRadioPresets[i];
+    };
+
+    // Fast path: already playing `station` and no leftover temporary preview
+    // slot exists in the current playlist.
+    const std::size_t cur = s_station_index.load(std::memory_order_acquire);
+    const std::size_t count = radio_player_station_count();
+    if (count == src_count && cur < count &&
+        std::strcmp(radio_player_station(cur).url, station.url) == 0) {
+        bool exact = true;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (std::strcmp(radio_player_station(i).url, read_src(i).url) != 0) {
+                exact = false;
+                break;
+            }
+        }
+        if (exact) return true;
+    }
+
+    // R453: choosing a station that belongs to the default list (a favorite, or
+    // a preset when 0 favorites) rebuilds the pure default list, evicting any
+    // stale temporary preview slot from the main-screen tuning rotation.
+    bool in_default = false;
+    for (std::size_t r = 0; r < src_count; ++r) {
+        if (std::strcmp(read_src(r).url, station.url) == 0) {
+            in_default = true;
+            break;
+        }
+    }
+
+    if (xSemaphoreTake(s_station_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
+    // Snapshot the CURRENTLY PLAYING slot's URL before rebuilding s_stations:
+    // a pinned temporary station may move slots below, which would otherwise
+    // overwrite slot `cur` and fool the same-stream check after we unlock.
+    char playing_url[sizeof(RadioStation::url)] = {};
+    if (cur < count) {
+        std::strncpy(playing_url, s_stations[cur].url, sizeof(playing_url) - 1);
+    }
+    std::size_t target = 0;
+    std::size_t write = 0;
+    if (in_default) {
+        for (std::size_t r = 0; r < src_count && write < kMaxStations; ++r) {
+            s_stations[write] = read_src(r);
+            if (std::strcmp(s_stations[write].url, station.url) == 0) target = write;
+            ++write;
+        }
+    } else {
+        // Unfavorited station: temporary audition at slot 0 + default list.
+        s_stations[0] = station;
+        write = 1;
+        for (std::size_t r = 0; r < src_count && write < kMaxStations; ++r) {
+            const RadioStation &tmp = read_src(r);
+            if (tmp.url[0] && std::strcmp(tmp.url, station.url) == 0) continue;
+            s_stations[write++] = tmp;
+        }
+    }
+    if (write < kMaxStations) {
+        std::memset(s_stations + write, 0, (kMaxStations - write) * sizeof(RadioStation));
+    }
+    s_station_count.store(write, std::memory_order_release);
+    xSemaphoreGive(s_station_mutex);
+
+    // If this exact stream is already live, only the slot layout changed:
+    // keep the HTTP/HLS session alive via request_still_current()'s URL match.
+    if (!s_finite_stream && s_stream_url[0] && playing_url[0] &&
+        std::strcmp(playing_url, station.url) == 0 &&
+        std::strcmp(station.url, s_stream_url) == 0) {
+        s_station_index.store(target, std::memory_order_release);
+        save_setting("station", static_cast<uint8_t>(target));
+        save_station_name(station.name);
+        radio_ui_set_station(target, radio_player_station_count(), station);
+        return true;
+    }
+
+    radio_player_set_station(target);
+    return true;
+}
+
+bool radio_player_current_is_favorite() {
+    return radio_library_is_favorite(radio_player_station(s_station_index.load()));
+}
+
+void radio_player_set_volume(uint8_t volume) {
+    settings_set_volume(volume);
+    if (!s_finite_stream) radio_ui_set_volume(radio_player_volume());
+}
+
+uint8_t radio_player_volume() {
+    return bsp_audio_get_master_volume();
+}
